@@ -1,5 +1,4 @@
 import datetime
-import html
 import re
 import sys
 import requests
@@ -88,34 +87,6 @@ def update_srt_texts(srt_text: str, updates: dict) -> str:
             lines = lines[:time_index + 1] + [updates[index]]
         output.append("\n".join(lines))
     return "\n\n".join(output) + "\n"
-
-
-def save_as_html(srt_text: str, output_path: str, title: str = ""):
-    """把原始 SRT 文本完整、原样以普通文字展示在 HTML 网页中。
-
-    不做任何格式转换，仅 html.escape 保证安全；用 lang="ja" 便于浏览器自带翻译。
-    """
-    escaped_title = html.escape(title or "字幕")
-    escaped_srt = html.escape(srt_text)
-    html_doc = f"""<!DOCTYPE html>
-<html lang="ja">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{escaped_title}</title>
-<style>
-  body {{ font-family: -apple-system, "PingFang SC", "Hiragino Sans", sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #222; }}
-  h1 {{ font-size: 1.1rem; }}
-  pre {{ white-space: pre-wrap; word-break: break-word; font-size: 1rem; line-height: 1.8; }}
-</style>
-</head>
-<body>
-<h1>{escaped_title}</h1>
-<pre>{escaped_srt}</pre>
-</body>
-</html>"""
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(html_doc)
 
 
 def format_timestamp(seconds: float) -> str:

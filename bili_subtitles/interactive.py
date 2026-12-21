@@ -26,8 +26,6 @@ from .backup import upload_gist, download_gist
 from .translate import DEFAULT_BASE_URL, DEFAULT_MODEL, translate_segments
 from .transcriber import (
     save_as_srt,
-    save_as_html,
-    build_srt_text,
     build_output_filename,
     build_txt_header,
     parse_srt_text,
@@ -46,31 +44,39 @@ LOCAL_MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".m4v", ".webm", ".ts", ".m4a", ".mp
 BANNER = """==============================================
     B站视频字幕工具 · 交互模式
 ==============================================
+  B站视频
   1. B站视频链接转字幕
   2. 查看UP主投稿
   3. 关注UP主管理
-  4. 本地文件转字幕（日语）
-  5. 本地文件转中文字幕（日语→中文）
-  6. 修复补充翻译
   7. 设置登录Cookie
   8. 设置输出格式
   g. Gist备份 / 恢复
+  ----------------------------------------------
+  本地文件
+  4. 本地文件转字幕（日语）
+  5. 本地文件转中文字幕（日语→中文）
+  6. 修复补充翻译
   t. 翻译设置（日语→中文）
+  ----------------------------------------------
   h. 查看帮助
   0. 退出
 =============================================="""
 
 HELP = """可用命令:
+  【B站视频】
   1. B站视频链接转字幕   粘贴B站链接，生成字幕并保存到 output/
   2. 查看UP主投稿   列出已关注 UP 主，选择后查看最新投稿并提取字幕
   3. 关注UP主管理   添加关注、查看列表、取消关注
-  4. 本地文件转字幕   输入本地媒体文件路径，生成日语字幕 + HTML（测试功能）
-  5. 本地文件转中文字幕   日语识别后逐条翻译，同时输出日文 .srt 与中文 .zh.srt；已有日文字幕会自动跳过识别
-  6. 修复补充翻译   对之前未翻译的条目重新翻译并回填到 .zh.srt
   7. 设置登录Cookie  指定 cookies.txt 路径，用于获取AI字幕
-  8. 设置输出格式   仅txt / 仅srt / 两者都要
+  8. 设置输出格式   仅txt / 仅srt / 两者都要（仅用于B站视频）
   g. Gist备份 / 恢复   备份关注列表、提取记录和 Cookie 到 GitHub Gist
+
+  【本地文件】
+  4. 本地文件转字幕   输入本地媒体文件路径，只输出日语 .srt 字幕（测试功能）
+  5. 本地文件转中文字幕   日语识别后逐条翻译，输出日文 .srt 与中文 .zh.srt；已有日文字幕会自动跳过识别
+  6. 修复补充翻译   对之前未翻译的条目重新翻译并回填到 .zh.srt
   t. 翻译设置   本地翻译模型（Ollama 等 OpenAI 兼容接口），用于生成本地文件的中文字幕
+
   h. 查看帮助
   0. 退出
 
@@ -463,52 +469,46 @@ def _process_local_file(path: str, show_progress: bool = True) -> tuple:
     return text, segments, None, title, "", None
 
 
-def _save_html_view(title: str, segments) -> None:
-    """把生成的字幕原文（SRT 格式文本）完整写入 HTML 文本框，浏览器可用自带翻译查看。"""
+def _save_local_japanese_srt(segments, title: str):
+    """本地文件只输出日文字幕文件，返回路径；没有片段返回 None。"""
+    if not segments:
+        return None
+    out_dir = os.path.join(os.getcwd(), OUTPUT_DIR)
+    os.makedirs(out_dir, exist_ok=True)
     safe_title = build_output_filename(title, "", None)
-    html_path = os.path.join(os.getcwd(), OUTPUT_DIR, f"{safe_title}.html")
-    save_as_html(build_srt_text(segments), html_path, title=title)
-    print(f"  ✓ 网页已生成: {os.path.basename(html_path)}（浏览器打开可用自带翻译功能）")
+    srt_path = os.path.join(out_dir, f"{safe_title}.srt")
+    save_as_srt(segments, srt_path)
+    return srt_path
 
 
-def _handle_local_file(path: str, output_mode: str) -> None:
-    """处理单个本地媒体文件：识别 → 保存 → 提示，带进度。"""
+def _handle_local_file(path: str) -> None:
+    """处理单个本地媒体文件：识别 → 保存日文字幕，带进度。"""
     print()
     try:
-        text, segments, srt_content, title, uploader, pubdate = _process_local_file(
-            path, show_progress=True
-        )
+        _, segments, _, title, _, _ = _process_local_file(path, show_progress=True)
         print()
-        txt_path, srt_path = _save_results(
-            text, segments, srt_content, title, uploader, pubdate, output_mode
-        )
-        reveal_path = txt_path or srt_path
-        if reveal_path and not _reveal_in_finder(reveal_path):
-            print(f"  ✓ 字幕已生成: {os.path.basename(reveal_path)}（位于 {OUTPUT_DIR}/ 目录）")
-        elif reveal_path:
-            print(f"  ✓ 字幕已生成: {os.path.basename(reveal_path)}")
-        elif output_mode == "srt":
+        srt_path = _save_local_japanese_srt(segments, title)
+        if not srt_path:
             print("  ⚠ 未能从该文件识别出文本，未能生成SRT")
-        # 同时输出一份 HTML 网页，含字幕原文，可在浏览器里用自带翻译查看
-        if segments:
-            _save_html_view(title, segments)
+            print()
+            return
+        if not _reveal_in_finder(srt_path):
+            print(f"  ✓ 字幕已生成: {os.path.basename(srt_path)}（位于 {OUTPUT_DIR}/ 目录）")
+        else:
+            print(f"  ✓ 字幕已生成: {os.path.basename(srt_path)}")
         print()
     except Exception as exc:
         print(f"  ✗ 处理失败: {exc}")
         print()
 
 
-def _handle_local_file_to_zh(path: str, output_mode: str, settings: dict) -> None:
+def _handle_local_file_to_zh(path: str, settings: dict) -> None:
     """本地媒体文件：日语识别 → 保存日文字幕 → 翻译并保存中文字幕。"""
     print()
     try:
-        text, segments, srt_content, title, uploader, pubdate = _process_local_file(
-            path, show_progress=True
-        )
+        _, segments, _, title, _, _ = _process_local_file(path, show_progress=True)
         print()
-        txt_path, srt_path = _save_results(
-            text, segments, srt_content, title, uploader, pubdate, output_mode
-        )
+        srt_path = _save_local_japanese_srt(segments, title)
         if srt_path:
             print(f"  ✓ 日文字幕: {os.path.basename(srt_path)}（位于 {OUTPUT_DIR}/ 目录）")
         if not segments:
@@ -856,7 +856,7 @@ def main():
         print("  [登录] 已使用Cookie")
     else:
         print("  [登录] 未设置Cookie，AI字幕可能获取不到")
-    print(f"  [输出] {OUTPUT_MODES[output_mode]}")
+    print(f"  [B站输出] {OUTPUT_MODES[output_mode]}")
     print()
 
     show_menu = False
@@ -896,14 +896,14 @@ def main():
         if lower == "4":
             path = _normalize_local_path(input("请输入本地媒体文件路径> "))
             if _is_local_media(path):
-                _handle_local_file(path, output_mode)
+                _handle_local_file(path)
             else:
                 print(f"  ✗ 找不到可用的本地媒体文件: {path}")
             continue
         if lower == "5":
             path = _normalize_local_path(input("请输入本地媒体文件路径> "))
             if _is_local_media(path):
-                _handle_local_file_to_zh(path, output_mode, settings)
+                _handle_local_file_to_zh(path, settings)
             else:
                 print(f"  ✗ 找不到可用的本地媒体文件: {path}")
             continue
@@ -921,13 +921,13 @@ def main():
                 print(f"  ✗ 找不到文件: {path}")
             continue
         if lower == "8":
-            choice = _read_menu_command("请选择输出格式（1=仅txt 2=仅srt 3=两者都要）> ")
+            choice = _read_menu_command("请选择B站视频输出格式（1=仅txt 2=仅srt 3=两者都要）> ")
             mapping = {"1": "txt", "2": "srt", "3": "both"}
             if choice in mapping:
                 output_mode = mapping[choice]
                 settings["output_mode"] = output_mode
                 _save_settings(settings)
-                print(f"  ✓ 已设置输出: {OUTPUT_MODES[output_mode]}")
+                print(f"  ✓ 已设置B站视频输出: {OUTPUT_MODES[output_mode]}")
             else:
                 print("  ✗ 无效选择，请输入 1、2 或 3")
             continue
@@ -944,7 +944,7 @@ def main():
         # 本地媒体文件：直接走日语语音识别转字幕（测试性功能）
         local_path = _normalize_local_path(command)
         if _is_local_media(local_path):
-            _handle_local_file(local_path, output_mode)
+            _handle_local_file(local_path)
             continue
 
         _handle_bilibili_url(command, cookies_file, output_mode)
