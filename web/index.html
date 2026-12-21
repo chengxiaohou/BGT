@@ -697,8 +697,9 @@
     </div>
 
     <script>
-        // ── 配置：部署时由 GitHub Actions 替换为真实地址 ──
-        const WORKER_URL = "https://bili-subtitles.gold-trade.workers.dev";
+        // ── 配置：部署时由 GitHub Actions 替换为真实地址；本地开发(localhost)自动指向本地 worker ──
+        const _isLocal = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+        const WORKER_URL = _isLocal ? 'http://localhost:8787' : "https://bili-subtitles.gold-trade.workers.dev";
 
         let _result = null;
 
@@ -1184,7 +1185,13 @@
                     body: JSON.stringify({ mid, name, cookie: getSavedCookie() || '' })
                 });
                 if (!resp.ok) {
-                    body.innerHTML = '<div style="text-align:center;padding:24px;color:var(--log-error)">HTTP ' + resp.status + ': ' + resp.statusText + '</div>';
+                    let msg = 'HTTP ' + resp.status + ': ' + resp.statusText;
+                    try {
+                        const j = JSON.parse(await resp.text());
+                        msg += '<br>' + escapeHtml(j.error || '');
+                        if (j.debug) msg += '<br><span style="font-size:12px;opacity:.8">' + escapeHtml(j.debug) + '</span>';
+                    } catch (e) {}
+                    body.innerHTML = '<div style="text-align:center;padding:24px;color:var(--log-error)">' + msg + '</div>';
                     return;
                 }
                 const text = await resp.text();

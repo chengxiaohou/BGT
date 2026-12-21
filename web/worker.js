@@ -532,45 +532,58 @@ async function handleUpVideos(request) {
     }
 
     const userCookie = (body.cookie || "").trim();
-    const wbi = await getWbiKeys(userCookie);
+    const wbiKey = await getWbiKeys(userCookie);
 
-    // 依次尝试：真实用户 Cookie > 纯请求头（最不易触发风控）> 匿名 buvid
-    const strategies = [];
-    if (userCookie) strategies.push({ label: "user", headers: { ...BILI_HEADERS, Cookie: userCookie } });
-    strategies.push({ label: "plain", headers: { ...BILI_HEADERS } });
-    strategies.push({ label: "buvid", headers: { ...BILI_HEADERS, Cookie: await getBuvidCookies() } });
+    // 生成本次尝试用的匿名 buvid（每次轮换新 buvid，绕过 B站动态风控）
+    function freshBuvid() {
+      const rand = () => Math.floor(Math.random() * 16).toString(16);
+      const now = Date.now();
+      const v3 = generateBuvid() + "infoc";
+      return {
+        cookie: `buvid3=${v3}; buvid4=FD${generateBuvid()}${now}-infoc; b_nut=${Math.floor(now / 1000)}; b_lsid=${Array.from({ length: 32 }, rand).join("")}`,
+        value: v3,
+      };
+    }
+
+    // B站对空间接口做概率性动态风控（同一请求时好时坏），需多轮重试 + 换 buvid/请求头
+    // 尝试顺序：真实用户 Cookie > 纯请求头 > 匿名 buvid（每次轮换新 buvid）
+    const order = [];
+    if (userCookie) order.push("user");
+    order.push("plain", "buvid");
+    const MAX_ATTEMPTS = 6;
 
     let data = null;
     let debug = "";
-    for (const s of strategies) {
-      const signedQuery = encWbi({ mid, ps: 10, pn: 1, order: "pubdate", w_webid: "0" }, wbi.img_key, wbi.sub_key);
+    for (let i = 0; i < MAX_ATTEMPTS && !data; i++) {
+      const type = order[i % order.length];
+      let headers = { ...BILI_HEADERS };
+      if (type === "user") headers.Cookie = userCookie;
+      else if (type === "buvid") { const fb = freshBuvid(); headers.Cookie = fb.cookie; headers.Buvid = fb.value; }
+
+      const signedQuery = encWbi({ mid, ps: 10, pn: 1, order: "pubdate", w_webid: "0" }, wbiKey.img_key, wbiKey.sub_key);
       const spaceUrl = `https://api.bilibili.com/x/space/wbi/arc/search?${signedQuery}`;
-      // socket 直连
-      if (!data) {
+
+      for (const via of ["socket", "fetch"]) {
+        if (data) break;
         try {
-          const resp = await socketRequest(spaceUrl, { headers: s.headers });
-          debug += `[${s.label}:socket ${resp.status}] `;
-          if (resp.status === 200) {
-            const json = JSON.parse(resp.body);
-            if (json.code === 0 && json.data?.list?.vlist?.length) data = json;
-            else debug += `code=${json.code} `;
+          if (via === "socket") {
+            const resp = await socketRequest(spaceUrl, { headers });
+            if (resp.status === 200) {
+              const json = JSON.parse(resp.body);
+              if (json.code === 0 && json.data?.list?.vlist?.length) data = json;
+              else debug += `[a${i}:${type}:socket code=${json.code}] `;
+            } else debug += `[a${i}:${type}:socket ${resp.status}] `;
+          } else {
+            const resp = await fetch(spaceUrl, { headers });
+            const txt = await resp.text();
+            if (resp.status === 200) {
+              const json = JSON.parse(txt);
+              if (json.code === 0 && json.data?.list?.vlist?.length) data = json;
+              else debug += `[a${i}:${type}:fetch code=${json.code}] `;
+            } else debug += `[a${i}:${type}:fetch ${resp.status}] `;
           }
-        } catch (e) { debug += `[${s.label}:socket ${e.message}] `; }
+        } catch (e) { debug += `[a${i}:${type}:${via} ${e.message}] `; }
       }
-      // fetch 兜底
-      if (!data) {
-        try {
-          const resp = await fetch(spaceUrl, { headers: s.headers });
-          const txt = await resp.text();
-          debug += `[${s.label}:fetch ${resp.status}] `;
-          if (resp.status === 200) {
-            const json = JSON.parse(txt);
-            if (json.code === 0 && json.data?.list?.vlist?.length) data = json;
-            else debug += `code=${json.code} `;
-          }
-        } catch (e) { debug += `[${s.label}:fetch ${e.message}] `; }
-      }
-      if (data) break;
     }
 
     if (!data) {

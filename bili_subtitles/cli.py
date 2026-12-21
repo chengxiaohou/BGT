@@ -18,8 +18,10 @@ def _transcribe(audio_url: str, show_progress: bool) -> tuple:
     """用 Paraformer 执行中文语音识别。"""
     try:
         from .asr_sherpa import extract_audio_and_transcribe_paraformer
-    except ImportError:
-        raise click.ClickException("未安装 sherpa-onnx，请先运行：pip install sherpa-onnx")
+    except ImportError as exc:
+        raise click.ClickException(
+            f"语音识别依赖加载失败：{exc}（请在项目虚拟环境中运行 poetry install）"
+        )
     return extract_audio_and_transcribe_paraformer(audio_url, show_progress=show_progress)
 
 

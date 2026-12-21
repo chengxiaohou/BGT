@@ -1,5 +1,6 @@
 import datetime
 import html
+import re
 import sys
 import requests
 
@@ -44,6 +45,49 @@ def build_srt_text(segments: list) -> str:
 def save_as_srt(segments: list, output_path: str):
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(build_srt_text(segments))
+
+
+def _parse_timestamp(value: str) -> float:
+    """把「00:01:02,345」或「00:01:02.345」解析为秒。"""
+    hours, minutes, rest = value.strip().replace(".", ",").split(":")
+    seconds, millis = rest.split(",")
+    return int(hours) * 3600 + int(minutes) * 60 + int(seconds) + int(millis) / 1000
+
+
+def parse_srt_text(srt_text: str) -> list:
+    """解析 SRT 文本为片段列表 [{start, end, text}]。"""
+    segments = []
+    blocks = re.split(r"\r?\n\s*\r?\n", srt_text.strip())
+    for block in blocks:
+        lines = block.splitlines()
+        if len(lines) < 3:
+            continue
+        time_index = next((i for i, line in enumerate(lines) if "-->" in line), None)
+        if time_index is None:
+            continue
+        start_text, _, end_text = lines[time_index].partition("-->")
+        try:
+            start = _parse_timestamp(start_text)
+            end = _parse_timestamp(end_text)
+        except ValueError:
+            continue
+        text = "\n".join(lines[time_index + 1:]).strip()
+        if text:
+            segments.append({"start": start, "end": end, "text": text})
+    return segments
+
+
+def update_srt_texts(srt_text: str, updates: dict) -> str:
+    """按 0 起始的片段序号替换字幕文本，保留原序号与时间轴。"""
+    blocks = re.split(r"\r?\n\s*\r?\n", srt_text.strip())
+    output = []
+    for index, block in enumerate(blocks):
+        lines = block.splitlines()
+        if index in updates:
+            time_index = next((i for i, line in enumerate(lines) if "-->" in line), 1)
+            lines = lines[:time_index + 1] + [updates[index]]
+        output.append("\n".join(lines))
+    return "\n\n".join(output) + "\n"
 
 
 def save_as_html(srt_text: str, output_path: str, title: str = ""):
