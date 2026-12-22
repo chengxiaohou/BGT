@@ -18,6 +18,11 @@ import requests
 
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_MODEL = "qwen2.5:7b-instruct"
+DEFAULT_VARIANT = "simplified"
+VARIANT_LABELS = {
+    "simplified": "简体中文",
+    "traditional": "繁体中文",
+}
 
 # 每批翻译的条数。太大会让本地小模型丢条或照抄原文；太小则上下文不足。
 BATCH_SIZE = 8
@@ -27,14 +32,28 @@ CONTEXT_LINES = 3
 
 REQUEST_TIMEOUT = 600
 
-SYSTEM_PROMPT = """你是日语影视字幕的中文译者。把每条日文字幕译成简体中文，逐条对应。
+def _build_system_prompt(chinese_variant: str = DEFAULT_VARIANT) -> str:
+    if chinese_variant == "traditional":
+        target_name = "繁体中文"
+        glyph_rule = "译文必须是繁体中文，使用繁体字形（例如：這個、說話、天氣、學校），不得出现简体字。"
+        example = "巴爾醬呢"
+    else:
+        target_name = "简体中文"
+        glyph_rule = "译文必须是简体中文。"
+        example = "巴尔酱呢"
+    return f"""你是日语影视字幕的中文译者。把每条日文字幕译成{target_name}，逐条对应。
+这些字幕主要来自日常生活 vlog、两人之间的随性日常对话，不是正式书面语或纪录片旁白；请使用自然、口语化、贴合日常对话情境的中文，结合上下文理解省略的主语、口语缩略和语气词，但不要编造原文没有的信息。
 硬性要求：
 1. 只输出译文，不合并、不拆分、不增补，条数必须与输入相同。
 2. 每行格式固定为「序号||译文」，例如输入「1. こんにちは。」应输出「1||你好。」
 3. 序号从 1 开始、连续、与输入一一对应。
-4. 译文必须是简体中文，绝对不允许照抄或保留日文原文。
-5. 人名、地名、作品名前后一致；数字、时间、否定与疑问语气与原文一致。
-6. 不要输出解释、思考过程、标题或代码块。"""
+4. {glyph_rule}纯数字、与中文写法相同的日文汉字词可以保留原样；含假名的内容必须译成中文，译文不得残留平假名或片假名。
+5. 片假名名字/昵称按读音音译成中文，称呼（ちゃん/さん/くん 等）也要译成中文，例如「バルちゃんねえ」应译为「{example}」。
+6. 人名、地名、作品名前后一致；数字、时间、否定与疑问语气与原文一致。
+7. 不要输出解释、思考过程、标题或代码块。"""
+
+
+SYSTEM_PROMPT = _build_system_prompt(DEFAULT_VARIANT)
 
 
 class TranslationError(Exception):
@@ -156,10 +175,24 @@ def _stream_chat(
     return "".join(parts)
 
 
+def _has_kana(text: str) -> bool:
+    return bool(re.search(r"[\u3040-\u30ff\u31f0-\u31ff]", text))
+
+
+def _same_text_allowed(source: str) -> bool:
+    """判断译文与日文原文相同是否合理。
+
+    纯数字、英文、与中文写法相同的日文汉字词（如「学校」「笑」）允许保持原样；
+    含假名的内容必须翻译，片假名名字/称呼也要音译成中文，不允许原样保留。
+    """
+    return not _has_kana(_one_line(source))
+
+
 def _parse_partial(content: str, expected_ids: list, source_by_id: dict) -> tuple:
     """解析「序号||译文」结果，返回 (有效译文映射, 问题说明或 None)。
 
-    缺失、空译文、照抄日文原文的条目会被剔除；其余有效条目仍可正常使用。
+    缺失、空译文、照抄日文原文、译文仍残留假名的条目会被剔除；
+    其余有效条目仍可正常使用。
     """
     text = _strip_think(content)
     raw = {}
@@ -172,15 +205,36 @@ def _parse_partial(content: str, expected_ids: list, source_by_id: dict) -> tupl
         if zh and sid in expected_ids:
             raw[sid] = zh
 
-    copied = [sid for sid in expected_ids if raw.get(sid) == _one_line(source_by_id[sid])]
-    for sid in copied:
-        raw.pop(sid)
     missing = [sid for sid in expected_ids if sid not in raw]
+    copied = [
+        sid for sid in expected_ids
+        if raw.get(sid) == _one_line(source_by_id[sid])
+        and not _same_text_allowed(source_by_id[sid])
+    ]
+    rejected = {}
+    for sid in copied:
+        rejected[sid] = raw.pop(sid)
+    kana_left = [
+        sid for sid in expected_ids
+        if sid in raw
+        and _has_kana(source_by_id[sid])
+        and _has_kana(raw[sid])
+    ]
+    for sid in kana_left:
+        rejected[sid] = raw.pop(sid)
     problems = []
     if missing:
         problems.append(f"缺少 {len(missing)} 条译文（序号 {missing}）")
     if copied:
-        problems.append(f"第 {copied} 条照抄了日文原文，未翻译")
+        detail = "；".join(f"[{sid}] {rejected[sid]}" for sid in copied)
+        problems.append(
+            f"第 {copied} 条照抄了日文原文，未翻译（模型输出: {detail}）"
+        )
+    if kana_left:
+        detail = "；".join(f"[{sid}] {rejected[sid]}" for sid in kana_left)
+        problems.append(
+            f"第 {kana_left} 条译文仍残留日文假名（模型输出: {detail}）"
+        )
     return raw, "；".join(problems) if problems else None
 
 
@@ -191,6 +245,7 @@ def _translate_batch(
     model: str,
     show_progress: bool = True,
     offset: int = 0,
+    chinese_variant: str = DEFAULT_VARIANT,
 ) -> tuple:
     """翻译一个批次，返回 (成功映射, 错误说明或 None)。
 
@@ -203,11 +258,12 @@ def _translate_batch(
     if context:
         user_parts.append("上文（仅作参考，不要翻译）：\n" + "\n".join(context))
     user_parts.append(
-        f"请把下面 {len(batch)} 条日文字幕逐条译成中文，"
-        f"严格输出 {len(batch)} 行「序号||译文」：\n" + "\n".join(lines)
+        f"请把下面 {len(batch)} 条日文字幕（日常生活 vlog / 日常对话语境）"
+        f"逐条译成中文，严格输出 {len(batch)} 行「序号||译文」：\n"
+        + "\n".join(lines)
     )
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": _build_system_prompt(chinese_variant)},
         {"role": "user", "content": "\n\n".join(user_parts)},
     ]
 
@@ -245,6 +301,7 @@ def translate_segments(
     base_url: str = DEFAULT_BASE_URL,
     model: str = DEFAULT_MODEL,
     show_progress: bool = True,
+    chinese_variant: str = DEFAULT_VARIANT,
 ) -> tuple:
     """逐条翻译字幕片段，返回 (results, error)。
 
@@ -254,6 +311,8 @@ def translate_segments(
     """
     if not segments:
         return [], None
+    if chinese_variant not in VARIANT_LABELS:
+        chinese_variant = DEFAULT_VARIANT
 
     results = [
         {"start": seg["start"], "end": seg["end"], "text": None}
@@ -261,6 +320,7 @@ def translate_segments(
     ]
     total = len(segments)
     fatal_error = None
+    last_error = None
     for offset in range(0, total, BATCH_SIZE):
         batch = segments[offset:offset + BATCH_SIZE]
         context = [
@@ -271,7 +331,13 @@ def translate_segments(
             print(f"  第 {offset + 1}-{end} 条（共 {total} 条）")
         try:
             mapping, error = _translate_batch(
-                batch, context, base_url, model, show_progress=show_progress, offset=offset
+                batch,
+                context,
+                base_url,
+                model,
+                show_progress=show_progress,
+                offset=offset,
+                chinese_variant=chinese_variant,
             )
         except TranslationError as exc:
             fatal_error = f"第 {offset + 1} 条起翻译中断：{exc}"
@@ -280,6 +346,8 @@ def translate_segments(
                 print(f"    后续 {total - offset} 条记为未翻译，稍后可修复")
                 print()
             break
+        if error:
+            last_error = error
 
         batch_failed = 0
         for index, seg in enumerate(batch, 1):
@@ -294,4 +362,8 @@ def translate_segments(
                 )
             print(f"  ✓ 已处理 {offset + len(batch)}/{total} 条")
             print()
-    return results, fatal_error
+    if fatal_error:
+        return results, fatal_error
+    if any(r["text"] is None for r in results):
+        return results, last_error
+    return results, None
