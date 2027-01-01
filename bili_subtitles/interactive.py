@@ -9,8 +9,10 @@ import json
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -46,6 +48,16 @@ SETTINGS_PATH = os.path.join(os.path.expanduser("~"), ".bili-subtitles.json")
 
 # 测试性功能：本地媒体文件直接转字幕（目前仅日语）
 LOCAL_MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".m4v", ".webm", ".ts", ".m4a", ".mp3", ".aac", ".wav", ".flac"}
+VIDEO_MUX_EXTS = {".mp4", ".mov", ".m4v", ".mkv"}
+IMAGE_EXTS = {
+    ".png", ".jpg", ".jpeg", ".jpe", ".webp", ".gif", ".bmp",
+    ".tif", ".tiff", ".heic", ".heif", ".avif",
+}
+WEBP_SOURCE_EXTS = {".png", ".jpg", ".jpeg", ".jpe", ".webp", ".tif", ".tiff"}
+WEBP_MAX_EDGE = 3840
+WEBP_START_QUALITY = 85
+WEBP_MIN_EDGE = 1024
+WEBP_MAX_BYTES = 3 * 1024 * 1024
 
 
 BANNER = """==============================================
@@ -66,7 +78,12 @@ BANNER = """==============================================
   9. 本地文件转中文字幕（MLX Whisper 增强）
   10. 修复补充翻译
   11. 单句翻译（日语→中文）
+  12. 封装字幕到视频
   t. 翻译设置（日语→中文）
+  ----------------------------------------------
+  图片工具
+  13. 图片压缩（WebP 目标体积）
+  14. 从 Photos 相册筛选压缩
   ----------------------------------------------
   h. 查看帮助
   0. 退出
@@ -88,9 +105,14 @@ HELP = """可用命令:
   9. 本地文件转中文字幕（MLX Whisper 增强）   音量归一化 + silero VAD + mlx-whisper（Apple Silicon Metal 加速）；输出 <视频名>.mlx.ja.srt 与 <视频名>.mlx.zh.srt，测试期间与选项 7/8 输出分开保存
   10. 修复补充翻译   对之前未翻译的条目重新翻译并回填到中文字幕
   11. 单句翻译（日语→中文）   输入一句日语，使用当前翻译设置中的本地模型即时输出中文，不生成文件
+  12. 封装字幕到视频   输入视频路径，自动查找同目录同名字幕 <视频名>.srt 并直接原地封装进该视频；不生成新视频文件，音视频流直接复制，已有字幕流会被新字幕替换
   t. 翻译设置   本地翻译模型（Ollama 等 OpenAI 兼容接口）与译文语言（简体/繁体）
 
   本地文件字幕均保存在视频文件同目录；常规与 Whisper turbo 增强的中文字幕与视频同名 <视频名>.srt，便于播放器自动加载。
+
+  【图片工具】
+  13. 图片压缩（WebP 目标体积）   输入图片目录，将图片转成 WebP 输出到同级新目录 <目录名>_webp；默认最长边 3840、质量 85，自动调整确保每个文件不超过 3MB（通常几百 KB）；有损压缩，保留 ICC，原图不修改
+  14. 从 Photos 相册筛选压缩   列出 Photos 相册，按序号选择相册并输入大小阈值（MB）；自动创建临时相册「待压缩_相册名_时间」放入命中照片，按相册原顺序导出当前显示效果（保留裁剪/编辑）并压缩，输出命名从 000 开始按顺序编号，结果输出到 ~/Downloads/相册名_压缩_时间/；不删除原图、不自动导入 Photos；首次使用需允许自动化访问 Photos
 
   h. 查看帮助
   0. 退出
@@ -656,12 +678,15 @@ def _remember_local_path(settings: dict, path: str) -> None:
         _save_settings(settings)
 
 
-def _prompt_local_media_path(settings: dict) -> str:
+def _prompt_local_media_path(
+    settings: dict,
+    prompt: str = "请输入本地媒体文件路径> ",
+) -> str:
     """读取本地媒体路径；输入 0 时复用上次路径，无效时返回 None。"""
     last_path = settings.get("last_local_path")
     if isinstance(last_path, str) and last_path:
         print(f"  （输入 0 使用上次路径: {last_path}）")
-    raw = input("请输入本地媒体文件路径> ").strip()
+    raw = input(prompt).strip()
     if raw == "0":
         if not isinstance(last_path, str) or not last_path:
             print("  ⚠ 还没有上次路径记录")
@@ -675,6 +700,842 @@ def _prompt_local_media_path(settings: dict) -> str:
     if path and _is_local_media(path):
         _remember_local_path(settings, path)
     return path
+
+
+def _is_muxable_video(path: str) -> bool:
+    ext = os.path.splitext(path)[1].lower()
+    return os.path.isfile(path) and ext in VIDEO_MUX_EXTS
+
+
+def _find_ffmpeg() -> str:
+    for candidate in (
+        shutil.which("ffmpeg"),
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+    ):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _find_matching_subtitle_for_video(video_path: str) -> str:
+    """按优先级查找视频同目录同名字幕，兼容旧版 .zh.srt 和 MLX .mlx.zh.srt。"""
+    stem = os.path.splitext(os.path.abspath(video_path))[0]
+    candidates = [stem + ".srt"]
+    if stem.endswith("_muxed"):
+        base = stem[:-len("_muxed")]
+        candidates.extend([
+            base + ".srt",
+            base + ".zh.srt",
+            base + ".mlx.zh.srt",
+        ])
+    else:
+        candidates.extend([
+            stem + ".zh.srt",
+            stem + ".mlx.zh.srt",
+        ])
+    seen = set()
+    for path in candidates:
+        abs_path = os.path.abspath(path)
+        if abs_path in seen:
+            continue
+        seen.add(abs_path)
+        if os.path.isfile(abs_path) and os.path.getsize(abs_path) > 0:
+            return abs_path
+    return None
+
+
+def _mux_subtitle_into_video(video_path: str) -> bool:
+    """把同名字幕原地封装进视频；只保留新字幕流，替换已有字幕流，不生成新视频文件。
+
+    先写入同目录临时文件，成功后再原子替换原视频，失败时原视频保持不变。
+    """
+    video_path = os.path.abspath(video_path)
+    srt_path = _find_matching_subtitle_for_video(video_path)
+    if not srt_path:
+        stem = os.path.splitext(video_path)[0]
+        print(f"  ✗ 未找到同名字幕文件: {os.path.basename(stem)}.srt")
+        return False
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        print("  ✗ 找不到 ffmpeg，请确认已安装并加入 PATH")
+        return False
+
+    _, ext = os.path.splitext(video_path)
+    ext_lower = ext.lower()
+    subtitle_codec = "srt" if ext_lower == ".mkv" else "mov_text"
+
+    out_dir = os.path.dirname(video_path)
+    fd, temp_path = tempfile.mkstemp(
+        prefix=".muxing_",
+        suffix=ext_lower,
+        dir=out_dir,
+    )
+    os.close(fd)
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-y",
+        "-i", video_path,
+        "-i", srt_path,
+        # 只保留视频/音频流和输入 1 的新字幕，丢弃输入 0 里原有的字幕流
+        "-map", "0:v?",
+        "-map", "0:a?",
+        "-map", "1:s:0",
+        "-map_metadata", "0",
+        "-map_chapters", "0",
+        "-c", "copy",
+        "-c:s", subtitle_codec,
+        "-metadata:s:s:0", "language=chi",
+        "-metadata:s:s:0", "title=中文",
+        "-disposition:s:0", "default",
+        "-nostats",
+        temp_path,
+    ]
+    print(f"  视频: {_display_path(video_path)}")
+    print(f"  字幕: {_display_path(srt_path)}")
+    print("  正在原地封装（音视频流直接复制，替换已有字幕流）...")
+    try:
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if result.returncode != 0:
+            err_lines = (result.stderr or "").strip().splitlines()
+            detail = "\n".join(err_lines[-5:]) if err_lines else "未知错误"
+            print(f"  ✗ 封装失败: {detail}")
+            return False
+        os.replace(temp_path, video_path)
+        print(f"  ✓ 已原地封装字幕: {_display_path(video_path)}")
+        return True
+    except OSError as exc:
+        print(f"  ✗ 封装失败: {exc}")
+        return False
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+def _handle_mux_subtitles(settings: dict) -> None:
+    """选项 12：输入视频路径，自动查找同名字幕并封装/替换。"""
+    print()
+    path = _prompt_local_media_path(settings, "请输入视频文件路径> ")
+    if not path:
+        print()
+        return
+    if not os.path.isfile(path):
+        print(f"  ✗ 找不到视频文件: {path}")
+        print()
+        return
+    if not _is_muxable_video(path):
+        print("  ✗ 仅支持视频文件: mp4 / mov / m4v / mkv")
+        print()
+        return
+    _mux_subtitle_into_video(path)
+    print()
+
+
+def _find_command(name: str, fallback_paths: tuple = ()) -> str:
+    candidates = [shutil.which(name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"]
+    candidates.extend(fallback_paths)
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _format_size(num_bytes: int) -> str:
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{num_bytes} B"
+
+
+def _prompt_image_directory_path(settings: dict) -> str:
+    """读取图片目录路径；输入 0 复用上次图片目录。"""
+    last_dir = settings.get("last_image_dir")
+    if isinstance(last_dir, str) and last_dir:
+        print(f"  （输入 0 使用上次目录: {last_dir}）")
+    try:
+        raw = input("请输入图片目录路径> ").strip()
+    except EOFError:
+        return None
+    if raw == "0":
+        if not isinstance(last_dir, str) or not last_dir:
+            print("  ⚠ 还没有上次图片目录记录")
+            return None
+        if not os.path.isdir(last_dir):
+            print(f"  ✗ 上次目录已不存在: {last_dir}")
+            return None
+        print(f"  ↪ 使用上次目录: {last_dir}")
+        return last_dir
+    path = _normalize_local_path(raw)
+    if not path:
+        return None
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isdir(path):
+        print(f"  ✗ 找不到目录: {path}")
+        return None
+    if settings.get("last_image_dir") != path:
+        settings["last_image_dir"] = path
+        _save_settings(settings)
+    return path
+
+
+def _make_sibling_output_dir(input_dir: str, suffix: str = "_compressed") -> str:
+    """在同级创建不冲突的新目录：<目录名><suffix>。"""
+    input_dir = input_dir.rstrip(os.sep) or os.sep
+    parent = os.path.dirname(input_dir)
+    base = os.path.basename(input_dir) or "images"
+    output_dir = os.path.join(parent, f"{base}{suffix}")
+    index = 2
+    while os.path.exists(output_dir):
+        output_dir = os.path.join(parent, f"{base}{suffix}_{index}")
+        index += 1
+    os.makedirs(output_dir, exist_ok=False)
+    return output_dir
+
+
+
+
+
+def _probe_image_dimensions(image_path: str, ffprobe: str) -> tuple:
+    if not ffprobe:
+        return None
+    try:
+        out = subprocess.check_output(
+            [
+                ffprobe,
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "csv=p=0:s=x",
+                image_path,
+            ],
+            text=True,
+        ).strip()
+        width, height = out.splitlines()[0].split("x")[:2]
+        return int(width), int(height)
+    except Exception:
+        return None
+
+
+def _compress_single_image_to_webp(
+    src_path: str,
+    dst_path: str,
+    cwebp: str,
+    ffprobe: str,
+    metadata: str = "icc",
+) -> tuple:
+    """转成 WebP 并控制体积 <= 3MB；返回 (是否成功, 质量, 输出宽, 输出高, 说明)。"""
+    dims = _probe_image_dimensions(src_path, ffprobe)
+    max_edge = WEBP_MAX_EDGE
+    quality = WEBP_START_QUALITY
+    last_error = ""
+
+    for _ in range(24):
+        out_w = out_h = None
+        cmd = [
+            cwebp,
+            "-quiet",
+            "-mt",
+            "-q", str(quality),
+            "-metadata", metadata,
+        ]
+        if dims:
+            src_w, src_h = dims
+            longest = max(src_w, src_h)
+            if longest > max_edge:
+                scale = max_edge / longest
+                out_w = max(1, round(src_w * scale))
+                out_h = max(1, round(src_h * scale))
+                cmd += ["-resize", str(out_w), str(out_h)]
+            else:
+                out_w, out_h = src_w, src_h
+        cmd += [src_path, "-o", dst_path]
+        try:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as exc:
+            return False, quality, None, None, f"cwebp 无法运行: {exc}"
+        if result.returncode != 0 or not os.path.isfile(dst_path):
+            err_lines = (result.stderr or "").strip().splitlines()
+            last_error = err_lines[-1] if err_lines else f"退出码 {result.returncode}"
+            return False, quality, None, None, last_error
+        size = os.path.getsize(dst_path)
+        if size <= WEBP_MAX_BYTES:
+            return True, quality, out_w, out_h, ""
+        # 超过 3MB：先降质量，质量较低后再缩小长边
+        if quality > 45:
+            quality = max(40, quality - 5)
+        elif max_edge > WEBP_MIN_EDGE:
+            max_edge = max(WEBP_MIN_EDGE, int(max_edge * 0.8))
+            quality = 80
+        else:
+            quality = max(10, quality - 10)
+        last_error = f"超过 3MB（当前 {_format_size(size)}）"
+
+    if os.path.exists(dst_path):
+        try:
+            os.remove(dst_path)
+        except OSError:
+            pass
+    return False, quality, None, None, last_error or "无法压到 3MB 以内"
+
+
+def _collect_image_files(input_dir: str) -> list:
+    image_files = []
+    for root, dirs, files in os.walk(input_dir):
+        dirs.sort()
+        files.sort()
+        for filename in files:
+            ext = os.path.splitext(filename)[1].lower()
+            if ext not in IMAGE_EXTS:
+                continue
+            src_path = os.path.join(root, filename)
+            rel_path = os.path.relpath(src_path, input_dir)
+            image_files.append((src_path, rel_path, ext))
+    return image_files
+
+
+def _compress_image_files_to_output(
+    image_files: list,
+    output_dir: str,
+    cwebp: str,
+    ffprobe: str,
+    metadata: str = "icc",
+    sequence_names: bool = False,
+) -> tuple:
+    """把图片列表压缩到已有输出目录，返回 (压缩数, 复制数, 失败数, 前总大小, 后总大小)。"""
+    compressed = copied = failed = 0
+    total_before = total_after = 0
+    total = len(image_files)
+    seq_width = max(3, len(str(max(total - 1, 0)))) if total else 3
+    for idx, (src_path, rel_path, ext) in enumerate(image_files):
+        display_no = idx + 1
+        before = os.path.getsize(src_path)
+        total_before += before
+        if sequence_names:
+            seq = str(idx).zfill(seq_width)
+            output_rel = seq + (ext if ext not in WEBP_SOURCE_EXTS else ".webp")
+            fallback_rel = seq + ext
+        else:
+            output_rel = os.path.splitext(rel_path)[0] + ".webp"
+            fallback_rel = rel_path
+        if ext not in WEBP_SOURCE_EXTS:
+            dst_path = os.path.join(output_dir, fallback_rel)
+            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+            shutil.copy2(src_path, dst_path)
+            copied += 1
+            total_after += os.path.getsize(dst_path)
+            print(
+                f"  [{display_no}/{total}] - {rel_path} → {fallback_rel}: "
+                f"该格式暂不支持转 WebP，已原样复制"
+            )
+            continue
+
+        dst_path = os.path.join(output_dir, output_rel)
+        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+        ok, quality, out_w, out_h, detail = _compress_single_image_to_webp(
+            src_path, dst_path, cwebp, ffprobe, metadata=metadata
+        )
+        if not ok:
+            if os.path.exists(dst_path):
+                try:
+                    os.remove(dst_path)
+                except OSError:
+                    pass
+            fallback = os.path.join(output_dir, fallback_rel)
+            os.makedirs(os.path.dirname(fallback), exist_ok=True)
+            shutil.copy2(src_path, fallback)
+            failed += 1
+            total_after += os.path.getsize(fallback)
+            print(
+                f"  [{display_no}/{total}] ⚠ {rel_path} → {fallback_rel}: "
+                f"转 WebP 失败（{detail}），已原样复制"
+            )
+            continue
+
+        after = os.path.getsize(dst_path)
+        total_after += after
+        compressed += 1
+        saved_percent = (before - after) / before * 100 if before else 0
+        dims_text = f"{out_w}x{out_h}" if out_w and out_h else "原始尺寸"
+        print(
+            f"  [{display_no}/{total}] ✓ {rel_path} → {output_rel}: "
+            f"{_format_size(before)} → {_format_size(after)}"
+            f"（q{quality}, {dims_text}，-{saved_percent:.1f}%）"
+        )
+    return compressed, copied, failed, total_before, total_after
+
+
+def _print_compress_summary(
+    compressed: int,
+    copied: int,
+    failed: int,
+    total_before: int,
+    total_after: int,
+) -> None:
+    saved_total = total_before - total_after
+    saved_percent = saved_total / total_before * 100 if total_before else 0
+    print(
+        f"  完成：WebP 压缩 {compressed} 个，原样复制 {copied} 个，"
+        f"失败 {failed} 个"
+    )
+    print(
+        f"  总体积：{_format_size(total_before)} → {_format_size(total_after)}"
+        f"（节省 {saved_percent:.1f}%）"
+    )
+
+
+def _compress_image_directory(input_dir: str) -> str:
+    """目录内图片转 WebP 并按 3MB 上限自适应压缩，输出到同级新目录。"""
+    input_dir = os.path.abspath(input_dir)
+    image_files = _collect_image_files(input_dir)
+    if not image_files:
+        print("  ⚠ 该目录下没有找到支持的图片文件")
+        return None
+
+    cwebp = _find_command("cwebp")
+    if not cwebp:
+        print("  ✗ 找不到 cwebp，请先安装 WebP 工具（brew install webp）")
+        return None
+    ffprobe = _find_command("ffprobe")
+
+    output_dir = _make_sibling_output_dir(input_dir, suffix="_webp")
+    print(f"  输入目录: {_display_path(input_dir)}")
+    print(f"  输出目录: {_display_path(output_dir)}")
+    print(
+        f"  目标：WebP，最长边 ≤ {WEBP_MAX_EDGE}px，"
+        f"单文件 ≤ {WEBP_MAX_BYTES // (1024 * 1024)}MB"
+    )
+    print(f"  共找到 {len(image_files)} 个图片文件，开始处理...")
+    result = _compress_image_files_to_output(
+        image_files, output_dir, cwebp, ffprobe
+    )
+    _print_compress_summary(*result)
+    return output_dir
+
+
+def _handle_image_compression(settings: dict) -> None:
+    """选项 13：目录内图片压缩到目标体积，输出到同级新目录。"""
+    print()
+    input_dir = _prompt_image_directory_path(settings)
+    if not input_dir:
+        print()
+        return
+    try:
+        output_dir = _compress_image_directory(input_dir)
+    except Exception as exc:
+        print(f"  ✗ 处理失败: {exc}")
+        print()
+        return
+    if output_dir:
+        print(f"  输出目录: {_display_path(output_dir)}")
+    print()
+
+
+PHOTOS_LIST_SCRIPT = """on run argv
+    with timeout of 120 seconds
+        tell application "Photos"
+            set albumNames to {}
+            repeat with a in every album
+                set end of albumNames to (name of a as text)
+            end repeat
+            set AppleScript's text item delimiters to linefeed
+            set resultText to albumNames as text
+            set AppleScript's text item delimiters to ""
+            return resultText
+        end tell
+    end timeout
+end run"""
+
+
+PHOTOS_EXPORT_SCRIPT = """on run argv
+    set albumName to item 1 of argv
+    set minSize to (item 2 of argv) as integer
+    set tempAlbumName to item 3 of argv
+    set exportPath to item 4 of argv
+    set imageExts to {"jpg", "jpeg", "png", "webp", "tif", "tiff", "gif", "bmp", "heic", "heif", "JPG", "JPEG", "PNG", "WEBP", "TIF", "TIFF", "GIF", "BMP", "HEIC", "HEIF"}
+    with timeout of 3600 seconds
+        tell application "Photos"
+            set matches to (every album whose name is albumName)
+            if (count of matches) = 0 then error "找不到相册: " & albumName
+            set sourceAlbum to item 1 of matches
+            set candidates to (media items of sourceAlbum whose size >= minSize)
+            set selectedItems to {}
+            set totalSize to 0
+            repeat with mi in candidates
+                set fileNameText to (filename of mi as text)
+                set AppleScript's text item delimiters to "."
+                set nameParts to text items of fileNameText
+                set AppleScript's text item delimiters to ""
+                if (count of nameParts) > 1 then
+                    set extText to last item of nameParts
+                    if imageExts contains extText then
+                        set end of selectedItems to contents of mi
+                        set totalSize to totalSize + (size of mi)
+                    end if
+                end if
+            end repeat
+            if (count of selectedItems) = 0 then return "0" & tab & "0"
+            if exists album tempAlbumName then
+                set tempAlbum to album tempAlbumName
+            else
+                set tempAlbum to make new album named tempAlbumName
+            end if
+            add selectedItems to tempAlbum
+            set exportIndex to 0
+            repeat with exportItem in selectedItems
+                set subfolderPath to exportPath & "/" & (exportIndex as text)
+                do shell script "mkdir -p " & quoted form of subfolderPath
+                set oneItem to contents of exportItem
+                export {oneItem} to (POSIX file subfolderPath) using originals false
+                set exportIndex to exportIndex + 1
+            end repeat
+            return ((count of selectedItems) as text) & tab & (totalSize as text)
+        end tell
+    end timeout
+end run"""
+
+
+def _run_osascript(script: str, args=()) -> subprocess.CompletedProcess:
+    cmd = ["/usr/bin/osascript", "-e", script, *[str(arg) for arg in args]]
+    return subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _photos_osascript_error(stderr: str) -> str:
+    detail = (stderr or "").strip()
+    lower = detail.lower()
+    if (
+        "not authorized" in lower
+        or "not allowed" in lower
+        or "-1743" in detail
+        or "1743" in detail
+    ):
+        return (
+            "未获得 Photos 自动化权限，请到「系统设置 → 隐私与安全性 → 自动化」"
+            "允许当前终端控制“照片”"
+        )
+    return detail or "osascript 执行失败"
+
+
+def _list_photos_albums() -> tuple:
+    try:
+        result = _run_osascript(PHOTOS_LIST_SCRIPT)
+    except OSError as exc:
+        return [], f"无法运行 osascript: {exc}"
+    if result.returncode != 0:
+        return [], _photos_osascript_error(result.stderr)
+    albums = [
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip()
+    ]
+    return albums, ""
+
+
+def _export_photos_album(
+    album_name: str,
+    threshold_bytes: int,
+    temp_album_name: str,
+    export_dir: str,
+) -> tuple:
+    try:
+        result = _run_osascript(
+            PHOTOS_EXPORT_SCRIPT,
+            [album_name, threshold_bytes, temp_album_name, export_dir],
+        )
+    except OSError as exc:
+        return 0, 0, f"无法运行 osascript: {exc}"
+    if result.returncode != 0:
+        return 0, 0, _photos_osascript_error(result.stderr)
+    lines = [
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip()
+    ]
+    if not lines:
+        return 0, 0, "Photos 未返回导出结果"
+    parts = lines[-1].split("\t")
+    try:
+        count = int(parts[0])
+        total_size = int(parts[1]) if len(parts) > 1 else 0
+    except ValueError:
+        return 0, 0, f"无法解析 Photos 返回结果: {lines[-1]}"
+    return count, total_size, ""
+
+
+def _collect_ordered_exported_images(export_dir: str) -> list:
+    """Photos 导出目录按 0、1、2 子目录保存，按编号还原相册顺序。"""
+    indexed = []
+    for name in os.listdir(export_dir):
+        if not name.isdigit():
+            continue
+        subdir = os.path.join(export_dir, name)
+        if not os.path.isdir(subdir):
+            continue
+        files = _collect_image_files(subdir)
+        if files:
+            src_path, rel_path, ext = files[0]
+            indexed.append((int(name), src_path, rel_path, ext))
+    indexed.sort(key=lambda item: item[0])
+    return [
+        (src_path, rel_path, ext)
+        for _, src_path, rel_path, ext in indexed
+    ]
+
+
+def _make_photos_output_dir(album_name: str, stamp: str) -> str:
+    base_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+    if not os.path.isdir(base_dir):
+        base_dir = os.path.expanduser("~")
+    safe_name = re.sub(r'[\\/:*?"<>|]+', "_", album_name).strip(" .") or "相册"
+    safe_name = safe_name[:60]
+    output_dir = os.path.join(base_dir, f"{safe_name}_压缩_{stamp}")
+    index = 2
+    while os.path.exists(output_dir):
+        output_dir = os.path.join(base_dir, f"{safe_name}_压缩_{stamp}_{index}")
+        index += 1
+    os.makedirs(output_dir, exist_ok=False)
+    return output_dir
+
+
+def _open_output_directory(path: str) -> bool:
+    """在 macOS 访达中打开输出目录。"""
+    if sys.platform != "darwin":
+        return False
+    try:
+        subprocess.run(
+            ["/usr/bin/open", path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _wait_any_key(prompt: str = "按任意键返回...") -> None:
+    """等待用户按任意键（TTY 下无需回车），非 TTY 下退化为等待回车。"""
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    if termios is not None and sys.stdin.isatty():
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            os.read(fd, 1)
+            _discard_pending_input(fd, 0.05)
+        except (OSError, KeyboardInterrupt):
+            pass
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    else:
+        try:
+            sys.stdin.readline()
+        except (EOFError, KeyboardInterrupt):
+            pass
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+
+
+def _finish_photos_mode(output_dir: str = None) -> None:
+    """打开输出目录并等待按键后返回主菜单。"""
+    if output_dir:
+        if _open_output_directory(output_dir):
+            print("  ✓ 已自动打开输出目录")
+        else:
+            print(
+                f"  ⚠ 无法自动打开输出目录，请手动打开: "
+                f"{_display_path(output_dir)}"
+            )
+    _wait_any_key("按任意键返回...")
+    print()
+
+
+def _run_photos_export_and_compress(
+    album_name: str,
+    threshold_mb: float,
+    threshold_bytes: int,
+    cwebp: str,
+    ffprobe: str,
+    stamp: str,
+    temp_album_name: str,
+    export_dir: str,
+) -> str:
+    try:
+        count, total_size, error = _export_photos_album(
+            album_name,
+            threshold_bytes,
+            temp_album_name,
+            export_dir,
+        )
+        if error:
+            print(f"  ✗ {error}")
+            return None
+        if count == 0:
+            print("  ⚠ 该相册中没有符合大小条件的图片")
+            return None
+        print(
+            f"  ✓ 已导出 {count} 张，合计 {_format_size(total_size)}"
+            f"（临时相册: {temp_album_name}）"
+        )
+        ordered_images = _collect_ordered_exported_images(export_dir)
+        if not ordered_images:
+            print("  ✗ 导出目录中没有找到可处理的图片文件")
+            return None
+        output_dir = _make_photos_output_dir(album_name, stamp)
+        print(f"  输出目录: {_display_path(output_dir)}")
+        print(
+            f"  目标：WebP，最长边 ≤ {WEBP_MAX_EDGE}px，"
+            f"单文件 ≤ {WEBP_MAX_BYTES // (1024 * 1024)}MB"
+        )
+        print(f"  共 {len(ordered_images)} 个图片文件，开始处理...")
+        result = _compress_image_files_to_output(
+            ordered_images,
+            output_dir,
+            cwebp,
+            ffprobe,
+            metadata="all",
+            sequence_names=True,
+        )
+        _print_compress_summary(*result)
+        print(f"  压缩结果目录: {_display_path(output_dir)}")
+        print(
+            "  下一步：确认效果后，可在 Photos 临时相册手动删除原图，"
+            "再把输出目录中的图片拖入原相册"
+        )
+        return output_dir
+    except Exception as exc:
+        print(f"  ✗ 处理失败: {exc}")
+        return None
+
+
+def _handle_photos_album_compression(settings: dict) -> None:
+    """选项 14：列出 Photos 相册，筛选大图、建临时相册、导出并压缩。"""
+    print()
+    if not os.path.isfile("/usr/bin/osascript"):
+        print("  ✗ 找不到 osascript，无法访问 Photos")
+        _finish_photos_mode()
+        return
+    print("  正在读取 Photos 相册列表（首次使用需在系统弹窗中允许自动化访问）...")
+    albums, error = _list_photos_albums()
+    if error:
+        print(f"  ✗ {error}")
+        _finish_photos_mode()
+        return
+    if not albums:
+        print("  ⚠ Photos 中没有找到可用相册")
+        _finish_photos_mode()
+        return
+
+    for idx, name in enumerate(albums, 1):
+        print(f"  {idx}. {name}")
+    try:
+        raw_index = _read_menu_command(
+            "请输入相册序号> ",
+            instant=_instant_digits(len(albums)),
+            instant_sequences={
+                str(i) for i in range(10, len(albums) + 1)
+            },
+        )
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if not raw_index or raw_index == "0":
+        print("  已取消")
+        print()
+        return
+    try:
+        album_index = int(raw_index)
+    except ValueError:
+        print(f"  ✗ 无效序号: {raw_index}")
+        _finish_photos_mode()
+        return
+    if album_index < 1 or album_index > len(albums):
+        print(f"  ✗ 序号超出范围（1-{len(albums)}）")
+        _finish_photos_mode()
+        return
+    album_name = albums[album_index - 1]
+
+    try:
+        raw_mb = input("请输入筛选阈值（大于多少 MB，例如 3）> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if not raw_mb or raw_mb == "0":
+        print("  已取消")
+        print()
+        return
+    try:
+        threshold_mb = float(raw_mb)
+    except ValueError:
+        print(f"  ✗ 无效大小: {raw_mb}")
+        _finish_photos_mode()
+        return
+    if threshold_mb <= 0:
+        print("  ✗ 阈值必须大于 0")
+        _finish_photos_mode()
+        return
+    threshold_bytes = int(threshold_mb * 1024 * 1024)
+    if threshold_bytes <= 0:
+        print("  ✗ 阈值过小")
+        _finish_photos_mode()
+        return
+
+    cwebp = _find_command("cwebp")
+    if not cwebp:
+        print("  ✗ 找不到 cwebp，请先安装 WebP 工具（brew install webp）")
+        _finish_photos_mode()
+        return
+    ffprobe = _find_command("ffprobe")
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe_name = re.sub(r'[\\/:*?"<>|]+', "_", album_name).strip(" .") or "相册"
+    temp_album_name = f"待压缩_{safe_name[:40]}_{stamp}"
+    export_dir = tempfile.mkdtemp(prefix="bili_photos_export_")
+
+    print(f"  源相册: {album_name}")
+    print(f"  筛选条件: 大于 {threshold_mb:g} MB")
+    print(f"  临时相册: {temp_album_name}")
+    print("  正在创建临时相册并导出当前显示效果（保留裁剪/编辑；如照片在 iCloud 中会先下载）...")
+    output_dir = None
+    try:
+        output_dir = _run_photos_export_and_compress(
+            album_name,
+            threshold_mb,
+            threshold_bytes,
+            cwebp,
+            ffprobe,
+            stamp,
+            temp_album_name,
+            export_dir,
+        )
+    finally:
+        shutil.rmtree(export_dir, ignore_errors=True)
+    _finish_photos_mode(output_dir)
 
 
 def _segments_have_japanese(segments) -> bool:
@@ -1241,8 +2102,8 @@ def main():
         try:
             command = _read_menu_command(
                 "请选择功能> ",
-                instant=_instant_digits(11),
-                instant_sequences={"10", "11"},
+                instant=_instant_digits(14),
+                instant_sequences={"10", "11", "12", "13", "14"},
                 instant_letters={"g", "h", "t", "q"},
             )
         except (KeyboardInterrupt, EOFError):
@@ -1333,6 +2194,15 @@ def main():
         if lower == "11":
             _quick_translate(settings)
             continue
+        if lower == "12":
+            _handle_mux_subtitles(settings)
+            continue
+        if lower == "13":
+            _handle_image_compression(settings)
+            continue
+        if lower == "14":
+            _handle_photos_album_compression(settings)
+            continue
         if lower == "g":
             cookies_file = _gist_menu(settings, cookies_file)
             continue
@@ -1340,7 +2210,7 @@ def main():
             _translation_menu(settings)
             continue
         if command.isdigit():
-            print("  ✗ 无效指令，请输入 1-11、g、t、h 或 0 退出")
+            print("  ✗ 无效指令，请输入 1-14、g、t、h 或 0 退出")
             continue
 
         # 本地媒体文件：直接走日语语音识别转字幕（测试性功能）
